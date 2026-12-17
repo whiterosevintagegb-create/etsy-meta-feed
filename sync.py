@@ -93,17 +93,21 @@ def fetch_all_active_listings(headers: dict[str, str], shop_id: str, includes: s
             params=params,
             timeout=30,
         )
+        if not resp.ok:
+            print(f"Etsy API error {resp.status_code} at offset={offset}: {resp.text}")
         resp.raise_for_status()
         data = resp.json()
 
         batch = data.get("results") or []
+        total_count = data.get("count")
+        print(f"Page offset={offset}: received {len(batch)} items (reported count={total_count}).")
+
         if not batch:
             break
 
         all_listings.extend(batch)
-        total_count = data.get("count")
-
         offset += len(batch)
+
         if len(batch) < limit:
             break
         if total_count is not None and offset >= int(total_count):
