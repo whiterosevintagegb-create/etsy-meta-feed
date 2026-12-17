@@ -1,204 +1,291 @@
 import csv
 import os
+import sys
+from typing import Any, Dict, List, Optional
+
 import requests
 
-ETSY_TOKEN_URL = "https://api.etsy.com/v3/public/oauth/token"
 ETSY_API_BASE = "https://api.etsy.com/v3/application"
-CSV_PATH = "meta_catalog.csv"
+ETSY_TOKEN_URL = "https://api.etsy.com/v3/public/oauth/token"
+
+DEFAULT_SHOP_ID = "64733916"
+DEFAULT_OUTPUT_CSV = "meta_catalog.csv"
+PAGE_LIMIT = 100
 
 
-def extract_keystring(api_key: str) -> str:
-    """Return the keystring portion before ':'."""
-    cleaned = api_key.strip()
-    if ":" not in cleaned:
-        raise ValueError("ETSY_API_KEY must be in 'keystring:shared_secret' format.")
-    keystring = cleaned.split(":", 1)[0].strip()
-    if not keystring:
-        raise ValueError("ETSY_API_KEY is missing the keystring portion.")
-    return keystring
+def _clean_env(name: str, default: str = "") -> str:
+    raw = os.environ.get(name, default)
+    if raw is None:
+        return default
+    return raw.strip().strip('"').strip("'")
 
 
-def refresh_etsy_access_token(api_key: str, refresh_token: str) -> tuple[str, str | None]:
-    """Exchange ETSY_REFRESH_TOKEN for a fresh 1-hour OAuth access_token."""
-    keystring = extract_keystring(api_key)
+def parse_etsy_api_credentials() -> tuple[str, str, str]:
+    """
+    Parses Etsy credentials from environment variables.
+    Supports ETSY_API_KEY in 'keystring:shared_secret' format, or separate
+    ETSY_KEYSTRING / ETSY_SHARED_SECRET variables.
+    """
+    full_key = _clean_env("ETSY_API_KEY")
+    keystring = _clean_env("ETSY_KEYSTRING")
+    shared_secret = _clean_env("ETSY_SHARED_SECRET")
+
+    if full_key:
+        if ":" not in full_key:
+            raise ValueError(
+                "ETSY_API_KEY must be formatted as 'keystring:shared_secret'."
+            )
+        ks_part, ss_part = full_key.split(":", 1)
+        keystring = keystring or ks_part.strip()
+        shared_secret = shared_secret or ss_part.strip()
+
+    if not keystring or not shared_secret or ":" in keystring:
+        raise ValueError(
+            "Invalid Etsy API credentials: ensure keystring and shared_secret are set "
+            "without extra colons in the keystring."
+        )
+
+    formatted_api_key = f"{keystring}:{shared_secret}"
+    return keystring, shared_secret, formatted_api_key
+
+
+def refresh_etsy_access_token(keystring: str, refresh_token: str) -> Dict[str, Any]:
+    """Exchanges a refresh_token for a new access_token (and possible rotated refresh_token)."""
+    if not refresh_token:
+        raise ValueError("ETSY_REFRESH_TOKEN is missing or empty.")
 
     resp = requests.post(
         ETSY_TOKEN_URL,
         data={
             "grant_type": "refresh_token",
             "client_id": keystring,
-            "refresh_token": refresh_token.strip(),
+            "refresh_token": refresh_token,
         },
         timeout=30,
     )
-    if not resp.ok:
-        print(f"Etsy token refresh error {resp.status_code}: {resp.text}")
-    resp.raise_for_status()
-    payload = resp.json()
-
-    access_token = payload.get("access_token")
-    if not access_token:
-        raise RuntimeError("Etsy token refresh succeeded without returning an access_token.")
-
-    new_refresh_token = payload.get("refresh_token")
-    return access_token, new_refresh_token
-
-
-def resolve_shop_id(
-    headers: dict[str, str],
-    access_token: str,
-    shop_id: str | None = None,
-    shop_name: str | None = None,
-) -> str:
-    """Resolve numeric shop_id from config/env, authenticated user, or shop_name."""
-    if shop_id:
-        return str(shop_id).strip()
-
-    user_id = access_token.split(".", 1)[0].strip()
-    if user_id.isdigit():
-        shop_resp = requests.get(
-            f"{ETSY_API_BASE}/users/{user_id}/shops",
-            headers=headers,
-            timeout=30,
+    if resp.status_code != 200:
+        raise RuntimeError(
+            f"Etsy token refresh failed ({resp.status_code}): {resp.text[:500]}"
         )
-        if not shop_resp.ok:
-            print(f"Etsy user shops lookup error {shop_resp.status_code}: {shop_resp.text}")
-        shop_resp.raise_for_status()
-        shop_data = shop_resp.json()
-        if "shop_id" in shop_data:
-            return str(shop_data["shop_id"])
-        results = shop_data.get("results") or []
-        if results and "shop_id" in results[0]:
-            return str(results[0]["shop_id"])
 
-    if shop_name:
-        search_resp = requests.get(
-            f"{ETSY_API_BASE}/shops",
-            headers=headers,
-            params={"shop_name": shop_name},
-            timeout=30,
+    data = resp.json()
+    if not data.get("access_token"):
+        raise RuntimeError(f"Etsy token response missing access_token: {data}")
+
+    granted_scope = data.get("scope", "")
+    print(f"Granted OAuth scopes: {granted_scope!r}")
+
+    new_refresh = data.get("refresh_token")
+    if new_refresh and new_refresh != refresh_token:
+        print(
+            "Note: Etsy returned a rotated refresh_token; keep an eye on future runs if auth fails."
         )
-        if not search_resp.ok:
-            print(f"Etsy shop search error {search_resp.status_code}: {search_resp.text}")
-        search_resp.raise_for_status()
-        results = search_resp.json().get("results") or []
-        if results and "shop_id" in results[0]:
-            return str(results[0]["shop_id"])
 
-    raise RuntimeError("Could not resolve Etsy shop_id.")
+    return data
 
 
-def fetch_all_active_listings(headers: dict[str, str], shop_id: str, includes: str = "images") -> list[dict]:
-    """Fetch every active listing for a shop by paginating 100 items at a time."""
-    all_listings: list[dict] = []
-    limit = 100
+def resolve_shop_id(headers: Dict[str, str], configured_shop_id: str) -> str:
+    """Resolves shop_id from config or falls back to /v3/application/users/me."""
+    if configured_shop_id:
+        return configured_shop_id
+
+    me_resp = requests.get(f"{ETSY_API_BASE}/users/me", headers=headers, timeout=30)
+    me_resp.raise_for_status()
+    me_data = me_resp.json()
+    shop_id = me_data.get("shop_id")
+    if not shop_id:
+        raise RuntimeError(f"Could not determine shop_id from /users/me: {me_data}")
+    return str(shop_id)
+
+
+def fetch_all_active_listings(
+    headers: Dict[str, str],
+    shop_id: str,
+    includes: Optional[str] = "images",
+) -> List[Dict[str, Any]]:
+    """
+    Fetches all active listings for a shop using /shops/{shop_id}/listings?state=active
+    so authenticated requests paginate cleanly past offset=100.
+    """
+    url = f"{ETSY_API_BASE}/shops/{shop_id}/listings"
+    all_listings: List[Dict[str, Any]] = []
     offset = 0
+    expected_total: Optional[int] = None
 
     while True:
-        params = {
-            "limit": limit,
+        params: Dict[str, Any] = {
+            "state": "active",
+            "limit": PAGE_LIMIT,
             "offset": offset,
         }
         if includes:
             params["includes"] = includes
 
-        resp = requests.get(
-            f"{ETSY_API_BASE}/shops/{shop_id}/listings/active",
-            headers=headers,
-            params=params,
-            timeout=30,
+        resp = requests.get(url, headers=headers, params=params, timeout=30)
+        if resp.status_code != 200:
+            print(
+                f"Etsy API error {resp.status_code} at offset={offset}: {resp.text[:500]}"
+            )
+            resp.raise_for_status()
+
+        payload = resp.json()
+        results = payload.get("results", [])
+        reported_count = payload.get("count")
+        if isinstance(reported_count, int) and expected_total is None:
+            expected_total = reported_count
+
+        print(
+            f"Page offset={offset}: received {len(results)} items (reported count={reported_count})."
         )
-        if not resp.ok:
-            print(f"Etsy API error {resp.status_code} at offset={offset}: {resp.text}")
-        resp.raise_for_status()
-        data = resp.json()
 
-        batch = data.get("results") or []
-        total_count = data.get("count")
-        print(f"Page offset={offset}: received {len(batch)} items (reported count={total_count}).")
-
-        if not batch:
+        if not results:
             break
 
-        all_listings.extend(batch)
-        offset += len(batch)
+        all_listings.extend(results)
 
-        if len(batch) < limit:
-            break
-        if total_count is not None and offset >= int(total_count):
+        if len(results) < PAGE_LIMIT:
             break
 
+        if expected_total is not None and len(all_listings) >= expected_total:
+            break
+
+        offset += PAGE_LIMIT
+
+    print(f"Fetched {len(all_listings)} active listings.")
     return all_listings
 
 
-def fetch_etsy_listings_oauth(
-    shop_id: str | None = None,
-    shop_name: str | None = None,
-    includes: str = "images",
-) -> list[dict]:
-    api_key = os.environ.get("ETSY_API_KEY", "").strip()
-    refresh_token = os.environ.get("ETSY_REFRESH_TOKEN", "").strip()
+def extract_primary_image_url(listing: Dict[str, Any]) -> str:
+    """Extracts the highest-resolution primary image URL if images were included."""
+    images = listing.get("images")
+    if not isinstance(images, list) or not images:
+        return ""
 
-    if not api_key or not refresh_token:
-        raise RuntimeError("Missing ETSY_API_KEY or ETSY_REFRESH_TOKEN environment variable.")
-
-    access_token, rotated_refresh = refresh_etsy_access_token(api_key, refresh_token)
-    if not access_token:
-        raise RuntimeError("Missing OAuth access_token after refresh.")
-    if rotated_refresh and rotated_refresh != refresh_token:
-        print("Note: Etsy returned a rotated refresh_token; keep an eye on future runs if auth fails.")
-
-    headers = {
-        "x-api-key": api_key,
-        "Authorization": f"Bearer {access_token}",
-    }
-
-    resolved_shop_id = resolve_shop_id(headers, access_token, shop_id=shop_id, shop_name=shop_name)
-    listings = fetch_all_active_listings(headers, resolved_shop_id, includes=includes)
-    print(f"Fetched {len(listings)} active listings from Etsy shop {resolved_shop_id}.")
-    return listings
+    sorted_images = sorted(
+        images,
+        key=lambda img: img.get("rank", 9999) if isinstance(img, dict) else 9999,
+    )
+    primary = sorted_images[0] if isinstance(sorted_images[0], dict) else {}
+    return (
+        primary.get("url_fullxfull")
+        or primary.get("url_570xN")
+        or primary.get("url_170x135")
+        or ""
+    )
 
 
-def format_price(price_obj: dict | None) -> str:
+def format_price(listing: Dict[str, Any]) -> str:
+    """Formats Etsy price object {amount, divisor, currency_code} into '12.34 GBP'."""
+    price_obj = listing.get("price")
     if not isinstance(price_obj, dict):
         return ""
+
     amount = price_obj.get("amount")
-    divisor = price_obj.get("divisor", 100)
-    currency = price_obj.get("currency_code", "GBP")
-    if amount is None or not divisor:
+    divisor = price_obj.get("divisor") or 100
+    currency = price_obj.get("currency_code") or "GBP"
+
+    if amount is None:
         return ""
-    return f"{int(amount) / int(divisor):.2f} {currency}"
+
+    try:
+        value = float(amount) / float(divisor)
+        return f"{value:.2f} {currency}"
+    except (TypeError, ValueError, ZeroDivisionError):
+        return ""
 
 
-def write_meta_catalog_csv(listings: list[dict], output_path: str = CSV_PATH) -> None:
-    fieldnames = ["id", "title", "description", "availability", "condition", "price", "link", "image_link"]
+def build_meta_row(listing: Dict[str, Any]) -> Dict[str, str]:
+    """Maps an Etsy listing dict into a Meta catalog CSV row."""
+    listing_id = str(listing.get("listing_id", "")).strip()
+    title = " ".join(str(listing.get("title", "")).split())
+    description = " ".join(str(listing.get("description", "")).split())
+    url = str(listing.get("url", "")).strip()
+    if not url and listing_id:
+        url = f"https://www.etsy.com/listing/{listing_id}"
+
+    quantity = listing.get("quantity", 0)
+    try:
+        qty_int = int(quantity)
+    except (TypeError, ValueError):
+        qty_int = 0
+
+    availability = "in stock" if qty_int > 0 else "out of stock"
+    image_link = extract_primary_image_url(listing)
+    price_str = format_price(listing)
+
+    return {
+        "id": listing_id,
+        "title": title,
+        "description": description,
+        "availability": availability,
+        "condition": "used",
+        "price": price_str,
+        "link": url,
+        "image_link": image_link,
+    }
+
+
+def write_catalog_csv(listings: List[Dict[str, Any]], output_path: str) -> None:
+    """Writes normalized catalog rows to CSV."""
+    fieldnames = [
+        "id",
+        "title",
+        "description",
+        "availability",
+        "condition",
+        "price",
+        "link",
+        "image_link",
+    ]
+    rows = [build_meta_row(item) for item in listings if item.get("listing_id")]
+
     with open(output_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        for item in listings:
-            images = item.get("images") or []
-            first_image = images[0] if images and isinstance(images[0], dict) else {}
-            image_url = first_image.get("url_fullxfull") or first_image.get("url_570xN") or ""
-            quantity = int(item.get("quantity") or 0)
-            writer.writerow({
-                "id": item.get("listing_id", ""),
-                "title": item.get("title", ""),
-                "description": item.get("description", ""),
-                "availability": "in stock" if quantity > 0 else "out of stock",
-                "condition": "used",
-                "price": format_price(item.get("price")),
-                "link": item.get("url", ""),
-                "image_link": image_url,
-            })
-    print(f"Wrote {len(listings)} listings to {output_path}.")
+        writer.writerows(rows)
+
+    print(f"Wrote {len(rows)} listings to {output_path}")
+
+
+def fetch_etsy_listings_oauth(
+    configured_shop_id: str,
+    includes: Optional[str] = "images",
+) -> List[Dict[str, Any]]:
+    """Authenticates via OAuth refresh token and fetches all active shop listings."""
+    keystring, _, formatted_api_key = parse_etsy_api_credentials()
+    refresh_token = _clean_env("ETSY_REFRESH_TOKEN")
+
+    token_data = refresh_etsy_access_token(keystring, refresh_token)
+    access_token = token_data["access_token"].strip()
+
+    headers = {
+        "x-api-key": formatted_api_key,
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+    }
+
+    resolved_shop_id = resolve_shop_id(headers, configured_shop_id)
+    print(f"Using Etsy shop_id={resolved_shop_id}")
+
+    return fetch_all_active_listings(headers, resolved_shop_id, includes=includes)
+
+
+def main() -> int:
+    configured_shop_id = _clean_env("ETSY_SHOP_ID", DEFAULT_SHOP_ID)
+    output_csv = _clean_env("OUTPUT_CSV", DEFAULT_OUTPUT_CSV)
+    includes = _clean_env("ETSY_INCLUDES", "images") or None
+
+    try:
+        etsy_listings = fetch_etsy_listings_oauth(
+            configured_shop_id=configured_shop_id,
+            includes=includes,
+        )
+        write_catalog_csv(etsy_listings, output_csv)
+        return 0
+    except Exception as exc:
+        print(f"Sync failed: {exc}", file=sys.stderr)
+        raise
 
 
 if __name__ == "__main__":
-    configured_shop_id = os.environ.get("ETSY_SHOP_ID", "").strip() or None
-    configured_shop_name = os.environ.get("ETSY_SHOP_NAME", "").strip() or "WhiteRoseVintageGB"
-    etsy_listings = fetch_etsy_listings_oauth(
-        shop_id=configured_shop_id,
-        shop_name=configured_shop_name,
-        includes="images",
-    )
-    write_meta_catalog_csv(etsy_listings, CSV_PATH)
+    sys.exit(main())
