@@ -19,6 +19,7 @@ jobs:
       - run: pip install requests
       - env:
           ETSY_API_KEY: ${{ secrets.ETSY_API_KEY }}
+          ETSY_REFRESH_TOKEN: ${{ secrets.ETSY_REFRESH_TOKEN }}
           ETSY_SHOP_ID: ${{ secrets.ETSY_SHOP_ID }}
         run: python sync.py
       - run: |
