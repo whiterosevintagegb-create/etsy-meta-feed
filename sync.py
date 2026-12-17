@@ -18,6 +18,13 @@ def fetch_active_listings():
         )
         res = requests.get(url, headers=HEADERS, timeout=30)
         if not res.ok:
+            if (
+                res.status_code == 400
+                and "Offset exceeds the maximum allowed for anonymous requests" in res.text
+                and listings
+            ):
+                print("Reached anonymous offset cap; proceeding with fetched listings:", len(listings))
+                break
             print("Etsy API error response:", res.status_code, res.text)
             res.raise_for_status()
 
