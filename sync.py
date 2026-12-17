@@ -7,11 +7,19 @@ ETSY_API_BASE = "https://api.etsy.com/v3/application"
 CSV_PATH = "meta_catalog.csv"
 
 
+def extract_keystring(api_key: str) -> str:
+    """Return the keystring portion before ':' (or the whole string if no ':' is present)."""
+    cleaned = api_key.strip()
+    if ":" in cleaned:
+        return cleaned.split(":", 1)[0].strip()
+    return cleaned
+
+
 def refresh_etsy_access_token(api_key: str, refresh_token: str) -> tuple[str, str | None]:
     """Exchange ETSY_REFRESH_TOKEN for a fresh 1-hour OAuth access_token."""
-    if ":" not in api_key:
-        raise ValueError("ETSY_API_KEY must be in 'keystring:shared_secret' format.")
-    keystring = api_key.split(":", 1)[0].strip()
+    keystring = extract_keystring(api_key)
+    if not keystring:
+        raise ValueError("ETSY_API_KEY is empty.")
 
     resp = requests.post(
         ETSY_TOKEN_URL,
@@ -39,7 +47,7 @@ def resolve_shop_id(
     shop_id: str | None = None,
     shop_name: str | None = None,
 ) -> str:
-    """Resolve numeric shop_id either from config/env or from the authenticated user's shop."""
+    """Resolve numeric shop_id from config/env, authenticated user, or shop_name."""
     if shop_id:
         return str(shop_id).strip()
 
@@ -127,12 +135,15 @@ def fetch_etsy_listings_oauth(
     if not api_key or not refresh_token:
         raise RuntimeError("Missing ETSY_API_KEY or ETSY_REFRESH_TOKEN environment variable.")
 
+    keystring = extract_keystring(api_key)
     access_token, rotated_refresh = refresh_etsy_access_token(api_key, refresh_token)
+    if not access_token:
+        raise RuntimeError("Missing OAuth access_token after refresh.")
     if rotated_refresh and rotated_refresh != refresh_token:
         print("Note: Etsy returned a rotated refresh_token; keep an eye on future runs if auth fails.")
 
     headers = {
-        "x-api-key": api_key,
+        "x-api-key": keystring,
         "Authorization": f"Bearer {access_token}",
     }
 
@@ -142,7 +153,7 @@ def fetch_etsy_listings_oauth(
     return listings
 
 
-def format_price_gbp(price_obj: dict | None) -> str:
+def format_price(price_obj: dict | None) -> str:
     if not isinstance(price_obj, dict):
         return ""
     amount = price_obj.get("amount")
@@ -169,7 +180,7 @@ def write_meta_catalog_csv(listings: list[dict], output_path: str = CSV_PATH) ->
                 "description": item.get("description", ""),
                 "availability": "in stock" if quantity > 0 else "out of stock",
                 "condition": "used",
-                "price": format_price_gbp(item.get("price")),
+                "price": format_price(item.get("price")),
                 "link": item.get("url", ""),
                 "image_link": image_url,
             })
