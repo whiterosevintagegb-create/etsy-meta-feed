@@ -1,8 +1,10 @@
+import csv
 import os
 import requests
 
 ETSY_TOKEN_URL = "https://api.etsy.com/v3/public/oauth/token"
 ETSY_API_BASE = "https://api.etsy.com/v3/application"
+CSV_PATH = "meta_catalog.csv"
 
 
 def refresh_etsy_access_token(api_key: str, refresh_token: str) -> tuple[str, str | None]:
@@ -31,12 +33,16 @@ def refresh_etsy_access_token(api_key: str, refresh_token: str) -> tuple[str, st
     return access_token, new_refresh_token
 
 
-def resolve_shop_id(headers: dict[str, str], access_token: str, shop_id: str | None = None, shop_name: str | None = None) -> str:
+def resolve_shop_id(
+    headers: dict[str, str],
+    access_token: str,
+    shop_id: str | None = None,
+    shop_name: str | None = None,
+) -> str:
     """Resolve numeric shop_id either from config/env or from the authenticated user's shop."""
     if shop_id:
         return str(shop_id).strip()
 
-    # The numeric prefix before the first dot in Etsy's OAuth token is the user_id.
     user_id = access_token.split(".", 1)[0].strip()
     if user_id.isdigit():
         shop_resp = requests.get(
@@ -46,7 +52,6 @@ def resolve_shop_id(headers: dict[str, str], access_token: str, shop_id: str | N
         )
         shop_resp.raise_for_status()
         shop_data = shop_resp.json()
-        # Etsy returns shop details directly or under results depending on endpoint shape
         if "shop_id" in shop_data:
             return str(shop_data["shop_id"])
         results = shop_data.get("results") or []
@@ -107,7 +112,11 @@ def fetch_all_active_listings(headers: dict[str, str], shop_id: str, includes: s
     return all_listings
 
 
-def fetch_etsy_listings_oauth(shop_id: str | None = None, shop_name: str | None = None, includes: str = "images") -> list[dict]:
+def fetch_etsy_listings_oauth(
+    shop_id: str | None = None,
+    shop_name: str | None = None,
+    includes: str = "images",
+) -> list[dict]:
     api_key = os.environ.get("ETSY_API_KEY", "").strip()
     refresh_token = os.environ.get("ETSY_REFRESH_TOKEN", "").strip()
 
@@ -127,3 +136,48 @@ def fetch_etsy_listings_oauth(shop_id: str | None = None, shop_name: str | None 
     listings = fetch_all_active_listings(headers, resolved_shop_id, includes=includes)
     print(f"Fetched {len(listings)} active listings from Etsy shop {resolved_shop_id}.")
     return listings
+
+
+def format_price_gbp(price_obj: dict | None) -> str:
+    if not isinstance(price_obj, dict):
+        return ""
+    amount = price_obj.get("amount")
+    divisor = price_obj.get("divisor", 100)
+    currency = price_obj.get("currency_code", "GBP")
+    if amount is None or not divisor:
+        return ""
+    return f"{int(amount) / int(divisor):.2f} {currency}"
+
+
+def write_meta_catalog_csv(listings: list[dict], output_path: str = CSV_PATH) -> None:
+    fieldnames = ["id", "title", "description", "availability", "condition", "price", "link", "image_link"]
+    with open(output_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for item in listings:
+            images = item.get("images") or []
+            first_image = images[0] if images and isinstance(images[0], dict) else {}
+            image_url = first_image.get("url_fullxfull") or first_image.get("url_570xN") or ""
+            quantity = int(item.get("quantity") or 0)
+            writer.writerow({
+                "id": item.get("listing_id", ""),
+                "title": item.get("title", ""),
+                "description": item.get("description", ""),
+                "availability": "in stock" if quantity > 0 else "out of stock",
+                "condition": "used",
+                "price": format_price_gbp(item.get("price")),
+                "link": item.get("url", ""),
+                "image_link": image_url,
+            })
+    print(f"Wrote {len(listings)} listings to {output_path}.")
+
+
+if __name__ == "__main__":
+    configured_shop_id = os.environ.get("ETSY_SHOP_ID", "").strip() or None
+    configured_shop_name = os.environ.get("ETSY_SHOP_NAME", "").strip() or "WhiteRoseVintageGB"
+    etsy_listings = fetch_etsy_listings_oauth(
+        shop_id=configured_shop_id,
+        shop_name=configured_shop_name,
+        includes="images",
+    )
+    write_meta_catalog_csv(etsy_listings, CSV_PATH)
