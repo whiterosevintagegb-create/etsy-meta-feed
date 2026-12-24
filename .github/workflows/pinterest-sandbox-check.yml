@@ -1,0 +1,17 @@
+name: Pinterest Sandbox Check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check-boards:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: List sandbox boards
+        env:
+          PINTEREST_ACCESS_TOKEN: ${{ secrets.PINTEREST_ACCESS_TOKEN }}
+        run: python pinterest_boards_check.py
