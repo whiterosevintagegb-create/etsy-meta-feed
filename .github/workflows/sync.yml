@@ -1,8 +1,8 @@
-name: Sync Etsy to Meta CSV
+name: Sync Etsy to Meta and Pinterest CSVs
 
 on:
   schedule:
-    - cron: '0 3 * * *'
+    - cron: '55 23 * * *'
   workflow_dispatch:
 
 permissions:
@@ -28,16 +28,19 @@ jobs:
           ETSY_API_KEY: ${{ secrets.ETSY_API_KEY }}
           ETSY_REFRESH_TOKEN: ${{ secrets.ETSY_REFRESH_TOKEN }}
           ETSY_SHOP_ID: ${{ secrets.ETSY_SHOP_ID }}
+          GITHUB_GIST_ID: ${{ secrets.GITHUB_GIST_ID }}
+          GITHUB_GIST_TOKEN: ${{ secrets.GITHUB_GIST_TOKEN }}
+          PINTEREST_BRAND: ${{ secrets.PINTEREST_BRAND }}
         run: python sync.py
 
-      - name: Commit and push updated catalog CSV
+      - name: Commit and push updated catalog CSVs
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add meta_catalog.csv
+          git add meta_catalog.csv pinterest_catalog.csv
           if ! git diff --cached --quiet; then
-            git commit -m "Update Meta catalog CSV from Etsy"
+            git commit -m "Update Meta and Pinterest catalog CSVs from Etsy"
             git push
           else
-            echo "No changes to meta_catalog.csv; skipping commit."
+            echo "No changes to catalog CSVs; skipping commit."
           fi
